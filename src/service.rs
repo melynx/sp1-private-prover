@@ -1,5 +1,5 @@
 use std::{
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::Duration,
 };
 
@@ -78,6 +78,7 @@ pub struct PrivateProverService {
     pub engine: Arc<dyn ProofEngine>,
     pub metrics: Metrics,
     pub ready: Arc<AtomicBool>,
+    metrics_scrape_lock: Arc<Mutex<()>>,
 }
 
 impl PrivateProverService {
@@ -87,13 +88,34 @@ impl PrivateProverService {
         engine: Arc<dyn ProofEngine>,
         metrics: Metrics,
     ) -> Self {
-        Self {
+        let service = Self {
             config: Arc::new(config),
             storage,
             engine,
             metrics,
             ready: Arc::new(AtomicBool::new(true)),
+            metrics_scrape_lock: Arc::new(Mutex::new(())),
+        };
+        if let Err(error) = service.sync_queued_metric() {
+            warn!(%error, "failed to initialize queued job metric from storage");
         }
+        service
+    }
+
+    pub fn sync_queued_metric(&self) -> Result<()> {
+        let queued = i64::try_from(self.storage.queued_count()?)
+            .context("queued job count exceeds Prometheus gauge range")?;
+        self.metrics.queued.set(queued);
+        Ok(())
+    }
+
+    pub fn gather_metrics(&self) -> Result<Vec<prometheus::proto::MetricFamily>> {
+        let _guard = self
+            .metrics_scrape_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.sync_queued_metric()?;
+        Ok(self.metrics.registry.gather())
     }
 
     #[allow(clippy::result_large_err)] // tonic::Status is the required gRPC error type.
@@ -122,7 +144,6 @@ impl PrivateProverService {
             }
             match self.storage.next_job() {
                 Ok(Some(job)) => {
-                    self.metrics.queued.dec();
                     self.metrics.active.set(1);
                     let result = self.process_job(&job).await;
                     self.metrics.active.set(0);
@@ -417,7 +438,6 @@ impl ProverNetwork for PrivateProverService {
             return Err(Status::already_exists("request identifier collision"));
         }
         self.metrics.requests.inc();
-        self.metrics.queued.inc();
         Ok(Response::new(RequestProofResponse {
             tx_hash: self.receipt(b"request_proof", &signer, &body.encode_to_vec()),
             body: Some(RequestProofResponseBody { request_id }),
@@ -583,7 +603,95 @@ fn failed_precondition(error: impl std::fmt::Display) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use axum::{body::Body, http::Request as HttpRequest};
+    use http_body_util::BodyExt;
+    use k256::ecdsa::SigningKey;
+    use sha3::{Digest as _, Keccak256};
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
     use super::*;
+    use crate::{
+        config::AccessMode,
+        engine::{DerivedProgram, UnavailableEngine},
+        http,
+        proto::network::{CancelRequestRequestBody, RequestProofRequestBody},
+    };
+
+    struct BlockingEngine {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProofEngine for BlockingEngine {
+        async fn derive_program(&self, _elf: &[u8]) -> Result<DerivedProgram> {
+            Ok(DerivedProgram {
+                vk_hash: vec![0xaa; 32],
+                vk: vec![1, 2, 3],
+            })
+        }
+
+        async fn prove(
+            &self,
+            _vk_hash: &[u8],
+            _elf: &[u8],
+            _stdin: SP1Stdin,
+            _mode: ProofMode,
+        ) -> Result<Vec<u8>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(b"proof-bytes".to_vec())
+        }
+    }
+
+    fn signer_address(key: &SigningKey) -> String {
+        let point = key.verifying_key().to_encoded_point(false);
+        let hash = Keccak256::digest(&point.as_bytes()[1..]);
+        format!("0x{}", hex::encode(&hash[12..]))
+    }
+
+    fn sign_body<M: Message>(key: &SigningKey, body: &M) -> Vec<u8> {
+        let message = body.encode_to_vec();
+        let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+        let mut hasher = Keccak256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(&message);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&digest).unwrap();
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.push(recovery_id.to_byte() + 27);
+        bytes
+    }
+
+    fn test_config(signers: &[&str]) -> Config {
+        let signer_addresses = signers.iter().map(|s| (*s).to_string()).collect();
+        Config {
+            access_mode: AccessMode::Allowlist,
+            signer_addresses,
+            ..Default::default()
+        }
+    }
+
+    async fn scraped_queued_metric(service: &PrivateProverService) -> i64 {
+        let response = http::router(service.clone())
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("sp1_private_prover_queued_jobs "))
+            .expect("queued metric line present");
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
 
     #[test]
     fn running_job_is_assigned_to_the_local_prover() {
@@ -591,5 +699,211 @@ mod tests {
             network_status(JobState::Running),
             (FulfillmentStatus::Assigned, ExecutionStatus::Unexecuted)
         );
+    }
+
+    #[tokio::test]
+    async fn service_startup_initializes_queued_metric_from_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = RequestProofRequestBody {
+            deadline: now() + 60,
+            ..Default::default()
+        };
+        {
+            let storage = Storage::open(dir.path()).unwrap();
+            storage.insert_job(&[1; 32], "0x01", &request).unwrap();
+            storage.insert_job(&[2; 32], "0x01", &request).unwrap();
+            storage.insert_job(&[3; 32], "0x01", &request).unwrap();
+            // Move one job to Running and one to Canceled before restart.
+            let _ = storage.next_job().unwrap().unwrap();
+            assert!(storage.cancel(&[3; 32], "0x01").unwrap());
+        }
+        // Reopening storage requeues the interrupted Running job, leaving 2 Queued jobs.
+        let storage = Storage::open(dir.path()).unwrap();
+        let service = PrivateProverService::new(
+            Config::default(),
+            storage,
+            Arc::new(UnavailableEngine("test".into())),
+            Metrics::new().unwrap(),
+        );
+        assert_eq!(service.metrics.queued.get(), 2);
+        assert_eq!(scraped_queued_metric(&service).await, 2);
+    }
+
+    #[tokio::test]
+    async fn metrics_track_submissions_worker_pickup_and_cancellations() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let key = SigningKey::from_slice(&[7_u8; 32]).unwrap();
+        let other_key = SigningKey::from_slice(&[8_u8; 32]).unwrap();
+        let signer = signer_address(&key);
+        let other_signer = signer_address(&other_key);
+
+        let vk_hash = vec![0xaa; 32];
+        let (program_uri, program_token) = storage
+            .create_upload(&signer, ArtifactType::Program as i32, 60)
+            .unwrap();
+        let elf = bincode::serialize(&b"\x7fELFtest".to_vec()).unwrap();
+        storage
+            .store_upload(
+                &program_token,
+                &zstd::encode_all(elf.as_slice(), 3).unwrap(),
+                1024,
+                1024,
+                10_000,
+            )
+            .unwrap();
+        storage
+            .insert_program(&Program {
+                vk_hash: vk_hash.clone(),
+                vk: vec![1, 2, 3],
+                program_uri,
+                name: None,
+                owner: decode_address(&signer).unwrap(),
+                created_at: now(),
+            })
+            .unwrap();
+        let (stdin_uri, stdin_token) = storage
+            .create_upload(&signer, ArtifactType::Stdin as i32, 60)
+            .unwrap();
+        let stdin_bytes = bincode::serialize(&SP1Stdin::new()).unwrap();
+        storage
+            .store_upload(
+                &stdin_token,
+                &zstd::encode_all(stdin_bytes.as_slice(), 3).unwrap(),
+                4096,
+                4096,
+                10_000,
+            )
+            .unwrap();
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let engine = Arc::new(BlockingEngine {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let service = PrivateProverService::new(
+            test_config(&[&signer, &other_signer]),
+            storage,
+            engine,
+            Metrics::new().unwrap(),
+        );
+        assert_eq!(scraped_queued_metric(&service).await, 0);
+
+        let deadline = now() + 60;
+        let submit = |nonce: u64| {
+            let body = RequestProofRequestBody {
+                nonce,
+                vk_hash: vk_hash.clone(),
+                version: CIRCUIT_VERSION.into(),
+                mode: ProofMode::Groth16 as i32,
+                stdin_uri: stdin_uri.clone(),
+                deadline,
+                cycle_limit: 1,
+                gas_limit: 1,
+                ..Default::default()
+            };
+            let signature = sign_body(&key, &body);
+            Request::new(RequestProofRequest {
+                format: MessageFormat::Binary as i32,
+                signature,
+                body: Some(body),
+            })
+        };
+
+        let first_id = service
+            .request_proof(submit(0))
+            .await
+            .unwrap()
+            .into_inner()
+            .body
+            .unwrap()
+            .request_id;
+        assert_eq!(scraped_queued_metric(&service).await, 1);
+
+        // Idempotent resubmission of the same request does not increment twice.
+        let duplicate_id = service
+            .request_proof(submit(0))
+            .await
+            .unwrap()
+            .into_inner()
+            .body
+            .unwrap()
+            .request_id;
+        assert_eq!(duplicate_id, first_id);
+        assert_eq!(scraped_queued_metric(&service).await, 1);
+
+        // Start the production worker loop so it claims the first job before submitting the second.
+        let worker = tokio::spawn(service.clone().worker_loop());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("worker claimed first job");
+        assert_eq!(scraped_queued_metric(&service).await, 0);
+
+        let second_id = service
+            .request_proof(submit(1))
+            .await
+            .unwrap()
+            .into_inner()
+            .body
+            .unwrap()
+            .request_id;
+        assert_eq!(scraped_queued_metric(&service).await, 1);
+
+        let cancel_with = |signing_key: &SigningKey, nonce: u64, request_id: Vec<u8>| {
+            let body = CancelRequestRequestBody { nonce, request_id };
+            let signature = sign_body(signing_key, &body);
+            Request::new(CancelRequestRequest {
+                format: MessageFormat::Binary as i32,
+                signature,
+                body: Some(body),
+            })
+        };
+
+        // Another signer cannot cancel the job; nonce and queued count remain untouched.
+        let denied = service
+            .cancel_request(cancel_with(&other_key, 0, second_id.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert_eq!(service.storage.nonce(&other_signer).unwrap(), 0);
+        assert_eq!(scraped_queued_metric(&service).await, 1);
+
+        // Canceling an unknown request_id leaves the queued count unchanged.
+        service
+            .cancel_request(cancel_with(&key, 2, vec![0x99; 32]))
+            .await
+            .unwrap();
+        assert_eq!(scraped_queued_metric(&service).await, 1);
+
+        // Canceling the queued second job drops the metric to 0.
+        service
+            .cancel_request(cancel_with(&key, 3, second_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(scraped_queued_metric(&service).await, 0);
+
+        // Re-canceling an already canceled job stays at 0.
+        service
+            .cancel_request(cancel_with(&key, 4, second_id))
+            .await
+            .unwrap();
+        assert_eq!(scraped_queued_metric(&service).await, 0);
+
+        // Canceling the currently Running first job stays at 0 (never negative).
+        service
+            .cancel_request(cancel_with(&key, 5, first_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(scraped_queued_metric(&service).await, 0);
+
+        release.notify_one();
+        worker.abort();
+        let _ = worker.await;
+        assert_eq!(
+            service.storage.job(&first_id).unwrap().unwrap().state,
+            JobState::Canceled
+        );
+        assert_eq!(scraped_queued_metric(&service).await, 0);
     }
 }

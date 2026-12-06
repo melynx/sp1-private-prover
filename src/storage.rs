@@ -253,6 +253,15 @@ impl Storage {
         Ok(())
     }
 
+    pub fn queued_count(&self) -> Result<usize> {
+        let count: usize = self.connection.lock().unwrap().query_row(
+            "SELECT count(*) FROM jobs WHERE state='queued'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     pub fn queue_counts(&self, signer: &str) -> Result<(usize, usize, usize)> {
         let connection = self.connection.lock().unwrap();
         let global: usize = connection.query_row(
@@ -290,36 +299,50 @@ impl Storage {
     pub fn next_job(&self) -> Result<Option<Job>> {
         let mut connection = self.connection.lock().unwrap();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT request_id FROM jobs WHERE state='queued' ORDER BY created_at LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(id) = id else {
-            return Ok(None);
-        };
-        tx.execute(
-            "UPDATE jobs SET state='running',updated_at=?1 WHERE request_id=?2",
-            params![now(), id],
-        )?;
-        tx.commit()?;
-        drop(connection);
-        self.job(&id)
+        loop {
+            let row: Option<RawJobRow> = tx
+                .query_row(
+                    "SELECT request_id,signer,request,state,proof_path,proof_token_hash,proof_token,proof_token_expires_at,error FROM jobs WHERE state='queued' ORDER BY created_at, rowid LIMIT 1",
+                    [],
+                    read_raw_job_row,
+                )
+                .optional()?;
+            let Some(raw) = row else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let request_id = raw.request_id.clone();
+            match raw.into_job() {
+                Ok(mut job) => {
+                    tx.execute(
+                        "UPDATE jobs SET state='running',updated_at=?1 WHERE request_id=?2",
+                        params![now(), job.request_id],
+                    )?;
+                    tx.commit()?;
+                    job.state = JobState::Running;
+                    return Ok(Some(job));
+                }
+                Err(error) => {
+                    tx.execute(
+                        "UPDATE jobs SET state='failed',error=?1,updated_at=?2 WHERE request_id=?3 AND state='queued'",
+                        params![format!("stored job request is corrupt: {error}"), now(), request_id],
+                    )?;
+                }
+            }
+        }
     }
 
     pub fn job(&self, request_id: &[u8]) -> Result<Option<Job>> {
-        self.connection.lock().unwrap().query_row(
-            "SELECT signer,request,state,proof_path,proof_token_hash,proof_token,proof_token_expires_at,error FROM jobs WHERE request_id=?1", [request_id],
-            |row| {
-                let bytes: Vec<u8> = row.get(1)?;
-                let request = RequestProofRequestBody::decode(bytes.as_slice()).map_err(|e| rusqlite::Error::FromSqlConversionFailure(bytes.len(), rusqlite::types::Type::Blob, Box::new(e)))?;
-                let state_text: String = row.get(2)?;
-                let state = JobState::parse(&state_text).map_err(|e| rusqlite::Error::FromSqlConversionFailure(state_text.len(), rusqlite::types::Type::Text, e.into()))?;
-                Ok(Job { request_id: request_id.to_vec(), signer: row.get(0)?, request, state, proof_path: row.get::<_, Option<String>>(3)?.map(PathBuf::from), proof_token_hash: row.get(4)?, proof_token: row.get(5)?, proof_token_expires_at: row.get(6)?, error: row.get(7)? })
-            },
-        ).optional().map_err(Into::into)
+        self.connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT request_id,signer,request,state,proof_path,proof_token_hash,proof_token,proof_token_expires_at,error FROM jobs WHERE request_id=?1",
+                [request_id],
+                decode_job_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn fulfill(
@@ -413,6 +436,63 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+struct RawJobRow {
+    request_id: Vec<u8>,
+    signer: String,
+    request_bytes: Vec<u8>,
+    state_text: String,
+    proof_path: Option<String>,
+    proof_token_hash: Option<Vec<u8>>,
+    proof_token: Option<String>,
+    proof_token_expires_at: Option<u64>,
+    error: Option<String>,
+}
+
+impl RawJobRow {
+    fn into_job(self) -> Result<Job> {
+        let request = RequestProofRequestBody::decode(self.request_bytes.as_slice())
+            .context("decode stored RequestProofRequestBody")?;
+        let state = JobState::parse(&self.state_text)?;
+        Ok(Job {
+            request_id: self.request_id,
+            signer: self.signer,
+            request,
+            state,
+            proof_path: self.proof_path.map(PathBuf::from),
+            proof_token_hash: self.proof_token_hash,
+            proof_token: self.proof_token,
+            proof_token_expires_at: self.proof_token_expires_at,
+            error: self.error,
+        })
+    }
+}
+
+fn read_raw_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJobRow> {
+    Ok(RawJobRow {
+        request_id: row.get(0)?,
+        signer: row.get(1)?,
+        request_bytes: row.get(2)?,
+        state_text: row.get(3)?,
+        proof_path: row.get(4)?,
+        proof_token_hash: row.get(5)?,
+        proof_token: row.get(6)?,
+        proof_token_expires_at: row.get(7)?,
+        error: row.get(8)?,
+    })
+}
+
+fn decode_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    let raw = read_raw_job_row(row)?;
+    let bytes_len = raw.request_bytes.len();
+    raw.into_job().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            bytes_len,
+            rusqlite::types::Type::Blob,
+            error.into(),
+        )
+    })
 }
 
 fn decompress_limited(compressed: &[u8], maximum: u64) -> Result<Vec<u8>> {
@@ -520,5 +600,95 @@ mod tests {
             storage.job(&[9; 32]).unwrap().unwrap().state,
             JobState::Queued
         );
+        assert_eq!(storage.queued_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn next_job_uses_fifo_order_and_cancel_only_affects_active_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let request = RequestProofRequestBody {
+            deadline: now() + 60,
+            ..Default::default()
+        };
+        storage.insert_job(&[1; 32], "0x01", &request).unwrap();
+        storage.insert_job(&[2; 32], "0x01", &request).unwrap();
+        storage.insert_job(&[3; 32], "0x01", &request).unwrap();
+        storage.insert_job(&[4; 32], "0x01", &request).unwrap();
+        assert_eq!(storage.queued_count().unwrap(), 4);
+
+        // Wrong signer and unknown job cannot cancel.
+        assert!(!storage.cancel(&[1; 32], "0x02").unwrap());
+        assert!(!storage.cancel(&[9; 32], "0x01").unwrap());
+        assert_eq!(storage.queued_count().unwrap(), 4);
+
+        // First job pops in FIFO order and transitions to Fulfilled (terminal).
+        let first = storage.next_job().unwrap().unwrap();
+        assert_eq!(first.request_id, vec![1; 32]);
+        storage.fulfill(&[1; 32], b"proof", 60, 1024).unwrap();
+        assert!(!storage.cancel(&[1; 32], "0x01").unwrap());
+        assert_eq!(storage.queued_count().unwrap(), 3);
+
+        // Second job pops in FIFO order and transitions to Failed (terminal).
+        let second = storage.next_job().unwrap().unwrap();
+        assert_eq!(second.request_id, vec![2; 32]);
+        storage.fail(&[2; 32], "boom").unwrap();
+        assert!(!storage.cancel(&[2; 32], "0x01").unwrap());
+        assert_eq!(storage.queued_count().unwrap(), 2);
+
+        // Third job pops to Running; cancel fourth while Queued, then cancel third while Running.
+        let third = storage.next_job().unwrap().unwrap();
+        assert_eq!(third.request_id, vec![3; 32]);
+        assert_eq!(storage.queued_count().unwrap(), 1);
+
+        assert!(storage.cancel(&[4; 32], "0x01").unwrap());
+        assert!(!storage.cancel(&[4; 32], "0x01").unwrap());
+        assert_eq!(storage.queued_count().unwrap(), 0);
+
+        assert!(storage.cancel(&[3; 32], "0x01").unwrap());
+        assert!(!storage.cancel(&[3; 32], "0x01").unwrap());
+        assert_eq!(storage.queued_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn corrupt_queued_job_is_failed_without_blocking_later_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        // Insert an unreadable protobuf payload as the oldest queued job.
+        storage
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO jobs(request_id,signer,request,state,created_at,updated_at) VALUES(?1,?2,?3,'queued',?4,?4)",
+                params![&[0xee_u8; 32][..], "0x01", &[0xff_u8, 0xff, 0xff][..], now()],
+            )
+            .unwrap();
+        let valid_request = RequestProofRequestBody {
+            deadline: now() + 60,
+            ..Default::default()
+        };
+        storage
+            .insert_job(&[0x01; 32], "0x01", &valid_request)
+            .unwrap();
+        assert_eq!(storage.queued_count().unwrap(), 2);
+
+        let next = storage.next_job().unwrap().unwrap();
+        assert_eq!(next.request_id, vec![0x01; 32]);
+        assert_eq!(next.state, JobState::Running);
+        assert_eq!(storage.queued_count().unwrap(), 0);
+
+        let (state, error): (String, Option<String>) = storage
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state, error FROM jobs WHERE request_id=?1",
+                [&[0xee_u8; 32][..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert!(error.unwrap_or_default().contains("corrupt"));
     }
 }

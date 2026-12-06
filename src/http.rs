@@ -95,12 +95,12 @@ async fn readiness_status(ready: &AtomicBool, engine: &dyn ProofEngine) -> Statu
     StatusCode::NO_CONTENT
 }
 async fn metrics(State(service): State<PrivateProverService>) -> Response {
+    let Ok(families) = service.gather_metrics() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let encoder = TextEncoder::new();
     let mut output = Vec::new();
-    if encoder
-        .encode(&service.metrics.registry.gather(), &mut output)
-        .is_err()
-    {
+    if encoder.encode(&families, &mut output).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     ([(header::CONTENT_TYPE, encoder.format_type())], output).into_response()
